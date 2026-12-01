@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from typing import Callable, Optional, List, Dict
+from urllib.parse import quote
 
 from v2.nacos.common.client_config import ClientConfig
 from v2.nacos.common.constants import Constants
@@ -46,7 +47,10 @@ class ServiceInfoCache:
                 if service is None:
                     continue
                 cache_key = get_service_cache_key(get_group_name(service.name, service.groupName), service.clusters)
-                service_map[cache_key] = service
+                # Legacy and encoded filenames can both exist after an upgrade.
+                old_service = service_map.get(cache_key)
+                if old_service is None or service.lastRefTime > old_service.lastRefTime:
+                    service_map[cache_key] = service
             except json.JSONDecodeError as e:
                 self.logger.error(f"failed to parse json:{cache_content}, err:{e}")
                 continue
@@ -96,7 +100,9 @@ class ServiceInfoCache:
 
             if not old_service or self.check_instance_changed(old_service, service):
                 self.logger.info(f"service key: {cache_key} was updated to: {str(service)}")
-                await write_to_file(self.logger, os.path.join(self.cache_dir, cache_key), to_json_string(service))
+                # Keep the logical key unchanged; escape only its on-disk name.
+                cache_file_name = quote(cache_key, safe="")
+                await write_to_file(self.logger, os.path.join(self.cache_dir, cache_file_name), to_json_string(service))
                 await self.sub_callback_manager.service_changed(cache_key, service)
             self.logger.info(f"current service map size: {len(self.service_info_map)}")
 
