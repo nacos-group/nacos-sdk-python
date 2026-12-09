@@ -2,8 +2,8 @@ import asyncio
 import json
 import logging
 import os
+from hashlib import sha256
 from typing import Callable, Optional, List, Dict
-from urllib.parse import quote
 
 from v2.nacos.common.client_config import ClientConfig
 from v2.nacos.common.constants import Constants
@@ -47,7 +47,7 @@ class ServiceInfoCache:
                 if service is None:
                     continue
                 cache_key = get_service_cache_key(get_group_name(service.name, service.groupName), service.clusters)
-                # Legacy and encoded filenames can both exist after an upgrade.
+                # Legacy, encoded and digest filenames can coexist after an upgrade.
                 old_service = service_map.get(cache_key)
                 if old_service is None or service.lastRefTime > old_service.lastRefTime:
                     service_map[cache_key] = service
@@ -100,9 +100,13 @@ class ServiceInfoCache:
 
             if not old_service or self.check_instance_changed(old_service, service):
                 self.logger.info(f"service key: {cache_key} was updated to: {str(service)}")
-                # Keep the logical key unchanged; escape only its on-disk name.
-                cache_file_name = quote(cache_key, safe="")
-                await write_to_file(self.logger, os.path.join(self.cache_dir, cache_file_name), to_json_string(service))
+                # Keep identity in the JSON and logical key; bound only the disk name.
+                cache_file_name = "service-" + sha256(cache_key.encode("utf-8")).hexdigest() + ".json"
+                try:
+                    await write_to_file(self.logger, os.path.join(self.cache_dir, cache_file_name), to_json_string(service))
+                except OSError as e:
+                    # A best-effort cache write must not prevent live notification.
+                    self.logger.warning(f"failed to write cache for service {cache_key}: {e}")
                 await self.sub_callback_manager.service_changed(cache_key, service)
             self.logger.info(f"current service map size: {len(self.service_info_map)}")
 
