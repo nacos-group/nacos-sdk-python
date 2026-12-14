@@ -150,6 +150,35 @@ class TestNamingCachePersistence(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await self.cache.get_service_info(service.name, service.groupName, ""), service)
 
+    async def test_startup_load_preserves_services_received_during_disk_read(self):
+        stale = self.make_service(version=1)
+        live = self.make_service(version=2)
+        live_only = self.make_service(name="live-only")
+        disk_only = self.make_service(name="disk-only")
+        notifications = await self.capture_notifications(live)
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def read_snapshots(*args):
+            started.set()
+            await resume.wait()
+            return {s.name: s.model_dump_json() for s in (stale, disk_only)}
+
+        with patch("v2.nacos.naming.cache.service_info_cache.read_all_files_in_dir", read_snapshots):
+            loading = asyncio.create_task(self.cache.load_cache_from_disk())
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                for service in (live, live_only):
+                    await asyncio.wait_for(self.cache.process_service(service), timeout=5)
+            finally:
+                resume.set()
+                await asyncio.wait_for(loading, timeout=5)
+
+        for service in (live, live_only, disk_only):
+            with self.subTest(name=service.name):
+                self.assertEqual(await self.cache.get_service_info(service.name, service.groupName, ""), service)
+        self.assertEqual(notifications, [live.hosts])
+
     async def test_newest_snapshot_wins_regardless_of_filename_order(self):
         services = [self.make_service(version=version) for version in (1, 2, 3)]
         await self.cache.process_service(services[-1])

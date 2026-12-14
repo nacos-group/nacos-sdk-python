@@ -56,12 +56,18 @@ class ServiceInfoCache:
                 continue
         self.logger.info(f"finish loading name cache, total file size: {len(cache_file_content_dict)}")
 
-        if service_map is None or len(service_map) == 0:
+        if not service_map:
             self.logger.info("[load_cache_from_disk] no cache file found, skip loading cache from disk.")
             return
 
-        self.service_info_map = service_map
-        self.logger.info("[load_cache_from_disk] loaded {%s} entries cache from disk.", len(service_map))
+        # Startup reads run in the background. Only seed keys that did not
+        # receive a live update while the files were being read.
+        async with self.lock:
+            previous_size = len(self.service_info_map)
+            for cache_key, service in service_map.items():
+                self.service_info_map.setdefault(cache_key, service)
+            loaded = len(self.service_info_map) - previous_size
+        self.logger.info("[load_cache_from_disk] loaded %s entries from disk.", loaded)
 
     async def process_service_json(self, data: str):
         try:
