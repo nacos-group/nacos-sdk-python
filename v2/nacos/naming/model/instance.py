@@ -41,7 +41,7 @@ class Instance(BaseModel):
                                                            Constants.DEFAULT_HEART_BEAT_INTERVAL)
 
     def get_instance_heart_beat_timeout(self):
-        return self.__get_metadata_by_key_with_int_default(PreservedMetadataKeys.HEART_BEAT_INTERVAL,
+        return self.__get_metadata_by_key_with_int_default(PreservedMetadataKeys.HEART_BEAT_TIMEOUT,
                                                            Constants.DEFAULT_HEART_BEAT_TIMEOUT)
 
     def get_ip_delete_timeout(self):
