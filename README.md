@@ -120,7 +120,7 @@ Get value of one config item following priority:
 ### Add Listener
 
 ```python
-async def config_listener(tenant, data_id, group, content):
+async def config_listener(tenant, group, data_id, content):
     print("listen, tenant:{} data_id:{} group:{} content:{}".format(tenant, data_id, group, content))
 
 await config_client.add_listener(dataID, groupName, config_listener)
