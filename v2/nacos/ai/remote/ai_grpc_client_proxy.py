@@ -217,8 +217,9 @@ class AIGRPCClientProxy:
 		if mcp_detail_info is None:
 			mcp_detail_info = await self.query_mcp_server(mcp_name, version)
 			await self.cache_holder.process_mcp_server_detail_info(mcp_detail_info)
-			await self.cache_holder.add_mcp_server_update_task(mcp_name, version)
 
+		# Unsubscribing stops polling but keeps the cached detail.
+		await self.cache_holder.add_mcp_server_update_task(mcp_name, version)
 		return mcp_detail_info
 
 	async def unsubscribe_mcp_server(self, mcp_name:str, version:str):
@@ -294,8 +295,8 @@ class AIGRPCClientProxy:
 		if agent_card_detail_info is None:
 			agent_card_detail_info = await self.get_agent_card(agent_name, version, "")
 			await self.agent_cache_holder.process_agent_card_detail_info(agent_card_detail_info)
-			await self.agent_cache_holder.add_agent_update_task(agent_name, version)
 
+		await self.agent_cache_holder.add_agent_update_task(agent_name, version)
 		return agent_card_detail_info
 
 	async def unsubscribe_agent(self, agent_name:str, version:str):

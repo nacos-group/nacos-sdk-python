@@ -37,20 +37,23 @@ class AgentInfoCacheHolder:
 
 	async def add_agent_update_task(self,agent_name:str ,version:str):
 		key = build_agent_key(agent_name,version)
-		if key not in self.task:
+		# The initial callback may have already unsubscribed.
+		if key not in self.task and self.agent_subscribe_manager.is_subscribed(agent_name, version):
 			self.task[key] = asyncio.create_task(self.update_agent(agent_name,version))
 
 	async def remove_agent_update_task(self,agent_name:str ,version:str):
 		key = build_agent_key(agent_name, version)
-		if key in self.task:
-			self.task[key].cancel()
+		# A new subscription can start its own poller while cancellation is pending.
+		task = self.task.pop(key, None)
+		if task is not None and task is not asyncio.current_task():
+			task.cancel()
 			try:
-				await self.task[key]
+				await task
 			except asyncio.CancelledError:
 				pass
-			del self.task[key]
 
 	async def update_agent(self,agent_name:str,version:str):
+		key = build_agent_key(agent_name, version)
 		while True:
 			try:
 				agent_card_detail = await self.ai_proxy.get_agent_card(agent_name, version,  "")
@@ -59,6 +62,9 @@ class AgentInfoCacheHolder:
 				self.logger.error(
 						f"query agent card error: {agent_name} -> {version},{e}")
 
+			# A callback can remove or replace this task. Let it finish before exiting.
+			if self.task.get(key) is not asyncio.current_task():
+				return
 			try:
 				await asyncio.sleep(10)
 			except asyncio.TimeoutError:
