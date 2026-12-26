@@ -104,7 +104,8 @@ class ServiceInfoCache:
             self.update_time_map[cache_key] = get_current_time_millis()
             self.service_info_map[cache_key] = service
 
-            if not old_service or self.check_instance_changed(old_service, service):
+            changed = not old_service or self.check_instance_changed(old_service, service)
+            if changed:
                 self.logger.info(f"service key: {cache_key} was updated to: {str(service)}")
                 # Keep identity in the JSON and logical key; bound only the disk name.
                 cache_file_name = "service-" + sha256(cache_key.encode("utf-8")).hexdigest() + ".json"
@@ -113,8 +114,11 @@ class ServiceInfoCache:
                 except OSError as e:
                     # A best-effort cache write must not prevent live notification.
                     self.logger.warning(f"failed to write cache for service {cache_key}: {e}")
-                await self.sub_callback_manager.service_changed(cache_key, service)
             self.logger.info(f"current service map size: {len(self.service_info_map)}")
+
+        # A listener may call list_instances, which takes the cache lock again.
+        if changed:
+            await self.sub_callback_manager.service_changed(cache_key, service)
 
     async def get_service_info(self, service_name, group_name, clusters) -> Service:
         cache_key = get_service_cache_key(get_group_name(service_name, group_name), clusters)

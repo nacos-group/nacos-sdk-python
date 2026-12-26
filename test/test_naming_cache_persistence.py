@@ -242,6 +242,24 @@ class TestNamingCachePersistence(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(notifications, [service.hosts])
                 self.assertEqual(await self.cache.get_service_info(service.name, service.groupName, ""), service)
 
+    async def test_callback_can_read_and_reprocess_the_cached_service(self):
+        service = self.make_service()
+        observed = []
+
+        async def callback(instances):
+            # A subscribed list_instances call reads and reprocesses the cache hit.
+            cached = await self.cache.get_service_info(service.name, service.groupName, service.clusters)
+            observed.append((instances, cached))
+            await self.cache.process_service(cached)
+
+        await self.cache.register_callback(
+            service.groupName + "@@" + service.name,
+            service.clusters,
+            SubscribeCallbackFuncWrapper(ClusterSelector([]), callback),
+        )
+        await asyncio.wait_for(self.cache.process_service(service), timeout=2)
+        self.assertEqual(observed, [(service.hosts, service)])
+
     async def test_callback_oserror_is_not_swallowed(self):
         service = self.make_service()
         error = OSError("listener failed")
