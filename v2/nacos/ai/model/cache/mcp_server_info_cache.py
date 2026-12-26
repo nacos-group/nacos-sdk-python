@@ -37,20 +37,23 @@ class McpServerInfoCacheHolder:
 
 	async def add_mcp_server_update_task(self,mcp_name:str ,version:str):
 		key = build_mcp_server_key(mcp_name,version)
-		if key not in self.task:
+		# The initial callback may have already unsubscribed.
+		if key not in self.task and self.mcp_server_subscribe_manager.is_subscribed(mcp_name, version):
 			self.task[key] = asyncio.create_task(self.update_mcp_server(mcp_name,version))
 
 	async def remove_mcp_server_update_task(self,mcp_name:str ,version:str):
 		key = build_mcp_server_key(mcp_name, version)
-		if key in self.task:
-			self.task[key].cancel()
+		# A new subscription can start its own poller while cancellation is pending.
+		task = self.task.pop(key, None)
+		if task is not None and task is not asyncio.current_task():
+			task.cancel()
 			try:
-				await self.task[key]
+				await task
 			except asyncio.CancelledError:
 				pass
-			del self.task[key]
 
 	async def update_mcp_server(self,mcp_name:str,version:str):
+		key = build_mcp_server_key(mcp_name, version)
 		while True:
 			try:
 				mcp_server_detail = await self.ai_proxy.query_mcp_server(mcp_name, version)
@@ -59,6 +62,9 @@ class McpServerInfoCacheHolder:
 				self.logger.error(
 						f"query mcp server error: {mcp_name} -> {version},{e}")
 
+			# A callback can remove or replace this task. Let it finish before exiting.
+			if self.task.get(key) is not asyncio.current_task():
+				return
 			try:
 				await asyncio.sleep(10)
 			except asyncio.TimeoutError:
