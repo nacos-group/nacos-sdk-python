@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+from collections import deque
 from hashlib import sha256
 from typing import Callable, Optional, List, Dict
 
@@ -24,6 +25,7 @@ class ServiceInfoCache:
         self.service_info_map: Dict[str, Service] = {}
         self.update_time_map = {}
         self.lock = asyncio.Lock()
+        self._pending_notifications: Dict[str, deque[Service]] = {}
         self.sub_callback_manager = SubscribeManager()
         self.update_cache_when_empty = client_config.update_cache_when_empty
         if client_config.load_cache_at_start:
@@ -116,9 +118,32 @@ class ServiceInfoCache:
                     self.logger.warning(f"failed to write cache for service {cache_key}: {e}")
             self.logger.info(f"current service map size: {len(self.service_info_map)}")
 
-        # A listener may call list_instances, which takes the cache lock again.
-        if changed:
+            if not changed:
+                return
+            # Queue in commit order. A listener can re-enter through subscribe,
+            # so it must never wait for its own notification to finish.
+            if cache_key in self._pending_notifications:
+                self._pending_notifications[cache_key].append(service)
+                return
+            pending = self._pending_notifications[cache_key] = deque()
+
+        # Only the first updater drains this key, always outside the cache lock.
+        try:
             await self.sub_callback_manager.service_changed(cache_key, service)
+        finally:
+            await self._drain_notifications(cache_key, pending)
+
+    async def _drain_notifications(self, cache_key: str, pending: deque[Service]):
+        try:
+            while pending:
+                try:
+                    await self.sub_callback_manager.service_changed(cache_key, pending.popleft())
+                except Exception:
+                    # The queued caller has returned. Keep later updates deliverable
+                    # without masking a failure from the original callback.
+                    self.logger.exception("notification failed for service %s", cache_key)
+        finally:
+            del self._pending_notifications[cache_key]
 
     async def get_service_info(self, service_name, group_name, clusters) -> Service:
         cache_key = get_service_cache_key(get_group_name(service_name, group_name), clusters)
