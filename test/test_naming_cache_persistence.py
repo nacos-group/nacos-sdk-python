@@ -319,6 +319,79 @@ class TestNamingCachePersistence(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(completed, [pushed.hosts, refreshed.hosts])
         self.assertEqual(second, completed)
 
+    async def test_cancelling_query_does_not_discard_acknowledged_pushes(self):
+        initial, query, third, fourth = [self.make_service(version=v) for v in range(1, 5)]
+        await self.cache.process_service(initial)
+        proxy = NamingGRPCClientProxy.__new__(NamingGRPCClientProxy)
+        proxy.service_info_cache = self.cache
+        proxy.redo_service = AsyncMock()
+        proxy.redo_service.is_subscribe_registered.return_value = False
+        proxy.do_subscribe = AsyncMock(return_value=query)
+        naming = NacosNamingService.__new__(NacosNamingService)
+        naming.grpc_client_proxy = proxy
+        handler = NamingPushRequestHandler(self.cache.logger, self.cache)
+        entered, resume, draining, finish, delivered = [asyncio.Event() for _ in range(5)]
+        first, second = [], []
+
+        async def slow_listener(instances):
+            if instances == query.hosts:
+                entered.set()
+                await resume.wait()
+            elif instances == third.hosts:
+                draining.set()
+                await finish.wait()
+            first.append(instances)
+
+        async def observer(instances):
+            second.append(instances)
+            if instances == fourth.hosts:
+                delivered.set()
+
+        await self.register_listener(query, slow_listener)
+        await self.register_listener(query, observer)
+        request = ListInstanceParam(service_name=query.name, subscribe=True, healthy_only=None)
+        task = asyncio.create_task(naming.list_instances(request))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            for service in (third, fourth):
+                await asyncio.wait_for(handler.request_reply(NotifySubscriberRequest(serviceInfo=service)), timeout=5)
+            resume.set()
+            await asyncio.wait_for(draining.wait(), timeout=5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            resume.set()
+            finish.set()
+
+        await asyncio.wait_for(delivered.wait(), timeout=5)
+        self.assertFalse(self.cache._pending_notifications)
+        await handler.request_reply(NotifySubscriberRequest(serviceInfo=fourth))
+        self.assertEqual(first, [query.hosts, third.hosts, fourth.hosts])
+        self.assertEqual(second, first)
+
+    async def test_detached_listener_error_is_reported_after_cancellation(self):
+        service = self.make_service()
+        started, resume, reported = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def callback(instances):
+            started.set()
+            await resume.wait()
+            raise OSError("listener failed")
+
+        await self.register_listener(service, callback)
+        task = asyncio.create_task(self.cache.process_service(service))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        with patch.object(self.cache.logger, "error", side_effect=lambda *a, **kw: reported.set()) as log:
+            resume.set()
+            await asyncio.wait_for(reported.wait(), timeout=5)
+        self.assertIsInstance(log.call_args.kwargs["exc_info"], OSError)
+        self.assertFalse(self.cache._pending_notifications)
+        self.assertFalse(self.cache._notification_tasks)
+
     async def test_queued_listener_failure_does_not_strand_later_updates(self):
         first, second, third = [self.make_service(version=v) for v in (1, 2, 3)]
 

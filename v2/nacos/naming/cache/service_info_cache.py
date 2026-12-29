@@ -4,7 +4,7 @@ import logging
 import os
 from collections import deque
 from hashlib import sha256
-from typing import Callable, Optional, List, Dict
+from typing import Optional, List, Dict
 
 from v2.nacos.common.client_config import ClientConfig
 from v2.nacos.common.constants import Constants
@@ -26,6 +26,7 @@ class ServiceInfoCache:
         self.update_time_map = {}
         self.lock = asyncio.Lock()
         self._pending_notifications: Dict[str, deque[Service]] = {}
+        self._notification_tasks: set[asyncio.Task] = set()
         self.sub_callback_manager = SubscribeManager()
         self.update_cache_when_empty = client_config.update_cache_when_empty
         if client_config.load_cache_at_start:
@@ -127,7 +128,22 @@ class ServiceInfoCache:
                 return
             pending = self._pending_notifications[cache_key] = deque()
 
-        # Only the first updater drains this key, always outside the cache lock.
+        # Other updates can already have returned to the push stream. Cancelling
+        # the original query must not cancel delivery of those committed updates.
+        task = asyncio.create_task(self._dispatch_notifications(cache_key, service, pending))
+        self._notification_tasks.add(task)
+        task.add_done_callback(self._notification_tasks.discard)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(self._report_detached_failure)
+            raise
+
+    def _report_detached_failure(self, task: asyncio.Task):
+        if not task.cancelled() and (error := task.exception()) is not None:
+            self.logger.error("notification failed after caller cancellation", exc_info=error)
+
+    async def _dispatch_notifications(self, cache_key: str, service: Service, pending: deque[Service]):
         try:
             await self.sub_callback_manager.service_changed(cache_key, service)
         finally:
