@@ -1,6 +1,6 @@
 import asyncio
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from v2.nacos.ai.model.a2a.a2a import AgentCardDetailInfo
 from v2.nacos.ai.model.ai_param import GetAgentCardParam, SubscribeAgentCardParam, SubscribeMcpServerParam
@@ -127,6 +127,51 @@ class TestAIResubscription(AIServiceTestCase):
 
 
 class PollingRaceTests:
+	async def test_unsubscribing_exact_poller_preserves_latest_notification(self):
+		polled, resume = asyncio.Event(), asyncio.Event()
+		started, release = asyncio.Event(), asyncio.Event()
+		latest = []
+
+		async def on_latest(*args):
+			if args[-1] is self.updated:
+				await release.wait()
+			latest.append(args[-1].description)
+
+		async def on_exact(*args):
+			started.set()
+			await release.wait()
+
+		async def wait_for_next_poll(delay):
+			polled.set()
+			await resume.wait()
+			resume.clear()
+
+		# Drive just the cache holder's polling interval, without sleeping in the test.
+		with patch(type(self.holder).__module__ + ".asyncio", wraps=asyncio) as clock:
+			clock.sleep = wait_for_next_poll
+			await self.subscribe(None, on_latest)
+			await asyncio.wait_for(polled.wait(), 2)
+			polled.clear()
+			latest_poller, = self.holder.task.values()
+			self.query.return_value = self.updated
+			self.assertIs(self.initial, await self.subscribe("1.0", on_exact))
+			await asyncio.wait_for(started.wait(), 2)
+			try:
+				await asyncio.wait_for(self.unsubscribe("1.0", on_exact), 2)
+				self.assertEqual([latest_poller], list(self.holder.task.values()))
+				for version in (None, "1.0"):
+					self.assertIs(self.updated, await self.get_cached(self.initial.name, version))
+			finally:
+				release.set()
+			# An unchanged response cannot recover a missed notification or duplicate it.
+			resume.set()
+			await asyncio.wait_for(polled.wait(), 2)
+			self.assertEqual(["initial", "updated"], latest)
+		await self.holder.shutdown()
+		self.assertTrue(latest_poller.done())
+		self.assertFalse(self.holder.task)
+		self.assertFalse(self.holder._deliveries)
+
 	async def test_cached_subscription_waits_to_poll_until_initial_callback_finishes(self):
 		started, release, notified = asyncio.Event(), asyncio.Event(), asyncio.Event()
 		first, second = [], []
@@ -285,6 +330,11 @@ class TestAgentCardPolling(PollingRaceTests, AIServiceTestCase):
 			agent_name=self.initial.name, version=version, subscribe_callback=callback,
 		))
 
+	async def unsubscribe(self, version, callback):
+		await self.service.unsubscribe_agent_card(SubscribeAgentCardParam(
+			agent_name=self.initial.name, version=version, subscribe_callback=callback,
+		))
+
 
 class TestMcpServerPolling(PollingRaceTests, AIServiceTestCase):
 	def setUp(self):
@@ -297,5 +347,10 @@ class TestMcpServerPolling(PollingRaceTests, AIServiceTestCase):
 
 	async def subscribe(self, version, callback):
 		return await self.service.subscribe_mcp_server(SubscribeMcpServerParam(
+			mcp_name=self.initial.name, version=version, subscribe_callback=callback,
+		))
+
+	async def unsubscribe(self, version, callback):
+		await self.service.unsubscribe_mcp_server(SubscribeMcpServerParam(
 			mcp_name=self.initial.name, version=version, subscribe_callback=callback,
 		))
