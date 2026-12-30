@@ -2,8 +2,9 @@ import asyncio
 import json
 import logging
 import os
+from collections import deque
 from hashlib import sha256
-from typing import Callable, Optional, List, Dict
+from typing import Optional, List, Dict
 
 from v2.nacos.common.client_config import ClientConfig
 from v2.nacos.common.constants import Constants
@@ -18,12 +19,17 @@ from v2.nacos.utils.file_util import read_all_files_in_dir, write_to_file
 
 
 class ServiceInfoCache:
+    _NOTIFICATION_SHUTDOWN_TIMEOUT = 1.0
+
     def __init__(self, client_config: ClientConfig):
         self.logger = logging.getLogger(Constants.NAMING_MODULE)
         self.cache_dir = os.path.join(client_config.cache_dir, Constants.NAMING_MODULE, client_config.namespace_id)
         self.service_info_map: Dict[str, Service] = {}
         self.update_time_map = {}
         self.lock = asyncio.Lock()
+        self._pending_notifications: Dict[str, deque[Service]] = {}
+        self._notification_tasks: set[asyncio.Task] = set()
+        self._closing = False
         self.sub_callback_manager = SubscribeManager()
         self.update_cache_when_empty = client_config.update_cache_when_empty
         if client_config.load_cache_at_start:
@@ -82,7 +88,7 @@ class ServiceInfoCache:
         await self.process_service(service)
 
     async def process_service(self, service: Service):
-        if service is None:
+        if service is None or self._closing:
             return
 
         if not self.update_cache_when_empty and len(service.hosts) == 0:
@@ -104,7 +110,8 @@ class ServiceInfoCache:
             self.update_time_map[cache_key] = get_current_time_millis()
             self.service_info_map[cache_key] = service
 
-            if not old_service or self.check_instance_changed(old_service, service):
+            changed = not old_service or self.check_instance_changed(old_service, service)
+            if changed:
                 self.logger.info(f"service key: {cache_key} was updated to: {str(service)}")
                 # Keep identity in the JSON and logical key; bound only the disk name.
                 cache_file_name = "service-" + sha256(cache_key.encode("utf-8")).hexdigest() + ".json"
@@ -113,8 +120,71 @@ class ServiceInfoCache:
                 except OSError as e:
                     # A best-effort cache write must not prevent live notification.
                     self.logger.warning(f"failed to write cache for service {cache_key}: {e}")
-                await self.sub_callback_manager.service_changed(cache_key, service)
             self.logger.info(f"current service map size: {len(self.service_info_map)}")
+
+            # Shutdown may have started while the cache write was in flight.
+            if not changed or self._closing:
+                return
+            # Queue in commit order. A listener can re-enter through subscribe,
+            # so it must never wait for its own notification to finish.
+            if cache_key in self._pending_notifications:
+                self._pending_notifications[cache_key].append(service)
+                return
+            pending = self._pending_notifications[cache_key] = deque()
+
+        # Other updates can already have returned to the push stream. Cancelling
+        # the original query must not cancel delivery of those committed updates.
+        task = asyncio.create_task(self._dispatch_notifications(cache_key, service, pending))
+        self._notification_tasks.add(task)
+        task.add_done_callback(self._notification_tasks.discard)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(self._report_detached_failure)
+            raise
+
+    def _report_detached_failure(self, task: asyncio.Task):
+        if not task.cancelled() and (error := task.exception()) is not None:
+            self.logger.error("notification failed after caller cancellation", exc_info=error)
+
+    async def _dispatch_notifications(self, cache_key: str, service: Service, pending: deque[Service]):
+        first_error = None
+        try:
+            try:
+                await self.sub_callback_manager.service_changed(cache_key, service)
+            except Exception as exc:
+                # Preserve the caller's error, but don't strand accepted updates.
+                # Dispatcher cancellation must instead skip straight to cleanup.
+                first_error = exc
+            while pending:
+                try:
+                    await self.sub_callback_manager.service_changed(cache_key, pending.popleft())
+                except Exception:
+                    # The queued caller has returned. Keep later updates deliverable
+                    # without masking a failure from the original callback.
+                    self.logger.exception("notification failed for service %s", cache_key)
+            if first_error is not None:
+                raise first_error
+        finally:
+            self._pending_notifications.pop(cache_key, None)
+
+    async def shutdown(self):
+        self._closing = True
+        # A listener can shut down its own client. It cannot wait for itself.
+        tasks = self._notification_tasks - {asyncio.current_task()}
+        try:
+            if tasks:
+                await asyncio.wait(tasks, timeout=self._NOTIFICATION_SHUTDOWN_TIMEOUT)
+        finally:
+            self.sub_callback_manager.stop()
+            for pending in self._pending_notifications.values():
+                pending.clear()
+            self._pending_notifications.clear()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def get_service_info(self, service_name, group_name, clusters) -> Service:
         cache_key = get_service_cache_key(get_group_name(service_name, group_name), clusters)
