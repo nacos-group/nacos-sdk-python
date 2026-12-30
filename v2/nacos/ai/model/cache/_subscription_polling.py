@@ -31,11 +31,8 @@ class _SubscriptionPolling:
 		tasks = [task for task in tasks if task is not None and task is not asyncio.current_task()]
 		for task in tasks:
 			task.cancel()
-		for task in tasks:
-			try:
-				await task
-			except asyncio.CancelledError:
-				pass
+		# _delivery_done logs callback failures. Only cancellation of this caller should propagate.
+		await asyncio.gather(*tasks, return_exceptions=True)
 
 	def _start_polling(self, key, update, name, version):
 		if not self._closed and key not in self.task:

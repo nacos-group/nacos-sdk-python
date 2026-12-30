@@ -8,6 +8,8 @@ from v2.nacos.ai.model.cache.agent_info_cache import AgentInfoCacheHolder
 from v2.nacos.ai.model.cache.agent_subscribe_manager import AgentSubscribeManager
 from v2.nacos.ai.model.cache.mcp_server_info_cache import McpServerInfoCacheHolder
 from v2.nacos.ai.model.cache.mcp_server_subscribe_manager import McpServerSubscribeManager
+from v2.nacos.ai.model.cache.prompt_cache_holder import PromptCacheHolder
+from v2.nacos.ai.model.cache.prompt_subscribe_manager import PromptSubscribeManager
 from v2.nacos.ai.model.mcp.mcp import McpServerDetailInfo
 from v2.nacos.ai.nacos_ai_service import NacosAIService
 from v2.nacos.ai.remote.ai_grpc_client_proxy import AIGRPCClientProxy
@@ -127,6 +129,77 @@ class TestAIResubscription(AIServiceTestCase):
 
 
 class PollingRaceTests:
+	async def start_exact_delivery(self, callback):
+		started = asyncio.Event()
+
+		async def on_exact(*args):
+			started.set()
+			await callback()
+
+		await self.subscribe(None, AsyncMock())
+		self.query.side_effect = lambda name, version, *args: self.updated if version else self.initial
+		self.assertIs(self.initial, await self.subscribe("1.0", on_exact))
+		await asyncio.wait_for(started.wait(), 2)
+		return on_exact
+
+	@staticmethod
+	async def fail_on_cancel():
+		try:
+			await asyncio.Event().wait()
+		finally:
+			raise OSError("callback cleanup failed")
+
+	async def test_shutdown_continues_after_delivery_cleanup_fails(self):
+		self.proxy.close_client = AsyncMock()
+		self.service.mcp_server_cache_holder = self.proxy.cache_holder
+		self.service.agent_info_cache_holder = self.proxy.agent_cache_holder
+		self.proxy.query_prompt = AsyncMock(return_value=None)
+		# Run the unrelated prompt poller once per event loop turn.
+		prompts = self.service.prompt_cache_holder = PromptCacheHolder(
+			PromptSubscribeManager(), self.proxy, update_interval=0,
+		)
+		self.addAsyncCleanup(prompts.shutdown)
+		await prompts.subscribe_prompt("unrelated", None, None)
+		await self.start_exact_delivery(self.fail_on_cancel)
+		tasks = [*self.holder.task.values(), *self.holder._deliveries.values(), *prompts.tasks.values()]
+		with self.assertLogs(self.holder.logger, level="ERROR") as logs:
+			await asyncio.wait_for(self.service.shutdown(), 2)
+		self.assertEqual(1, len(logs.records))
+		self.assertIsInstance(logs.records[0].exc_info[1], OSError)
+		self.assertTrue(all(task.done() for task in tasks))
+		self.assertFalse(self.holder.task)
+		self.assertFalse(self.holder._deliveries)
+		self.assertFalse(prompts.tasks)
+		self.proxy.query_prompt.reset_mock()
+		await asyncio.sleep(0)
+		self.proxy.query_prompt.assert_not_awaited()
+		await self.service.shutdown()
+
+	async def test_unsubscribe_isolates_delivery_cleanup_failure(self):
+		callback = await self.start_exact_delivery(self.fail_on_cancel)
+		with self.assertLogs(self.holder.logger, level="ERROR") as logs:
+			await asyncio.wait_for(self.unsubscribe("1.0", callback), 2)
+		self.assertEqual(1, len(logs.records))
+		self.assertEqual(1, len(self.holder.task))
+		self.assertFalse(self.holder._deliveries)
+
+	async def test_unsubscribe_preserves_caller_cancellation(self):
+		cleaning = asyncio.Event()
+
+		async def wait_for_cleanup():
+			try:
+				await asyncio.Event().wait()
+			finally:
+				cleaning.set()
+				await asyncio.Event().wait()
+
+		callback = await self.start_exact_delivery(wait_for_cleanup)
+		unsubscribe = asyncio.create_task(self.unsubscribe("1.0", callback))
+		await asyncio.wait_for(cleaning.wait(), 2)
+		unsubscribe.cancel()
+		with self.assertRaises(asyncio.CancelledError):
+			await asyncio.wait_for(unsubscribe, 2)
+
 	async def test_unsubscribing_exact_poller_preserves_latest_notification(self):
 		polled, resume = asyncio.Event(), asyncio.Event()
 		started, release = asyncio.Event(), asyncio.Event()
