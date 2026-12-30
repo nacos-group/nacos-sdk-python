@@ -19,6 +19,8 @@ from v2.nacos.utils.file_util import read_all_files_in_dir, write_to_file
 
 
 class ServiceInfoCache:
+    _NOTIFICATION_SHUTDOWN_TIMEOUT = 1.0
+
     def __init__(self, client_config: ClientConfig):
         self.logger = logging.getLogger(Constants.NAMING_MODULE)
         self.cache_dir = os.path.join(client_config.cache_dir, Constants.NAMING_MODULE, client_config.namespace_id)
@@ -27,6 +29,7 @@ class ServiceInfoCache:
         self.lock = asyncio.Lock()
         self._pending_notifications: Dict[str, deque[Service]] = {}
         self._notification_tasks: set[asyncio.Task] = set()
+        self._closing = False
         self.sub_callback_manager = SubscribeManager()
         self.update_cache_when_empty = client_config.update_cache_when_empty
         if client_config.load_cache_at_start:
@@ -85,7 +88,7 @@ class ServiceInfoCache:
         await self.process_service(service)
 
     async def process_service(self, service: Service):
-        if service is None:
+        if service is None or self._closing:
             return
 
         if not self.update_cache_when_empty and len(service.hosts) == 0:
@@ -119,7 +122,8 @@ class ServiceInfoCache:
                     self.logger.warning(f"failed to write cache for service {cache_key}: {e}")
             self.logger.info(f"current service map size: {len(self.service_info_map)}")
 
-            if not changed:
+            # Shutdown may have started while the cache write was in flight.
+            if not changed or self._closing:
                 return
             # Queue in commit order. A listener can re-enter through subscribe,
             # so it must never wait for its own notification to finish.
@@ -144,13 +148,14 @@ class ServiceInfoCache:
             self.logger.error("notification failed after caller cancellation", exc_info=error)
 
     async def _dispatch_notifications(self, cache_key: str, service: Service, pending: deque[Service]):
+        first_error = None
         try:
-            await self.sub_callback_manager.service_changed(cache_key, service)
-        finally:
-            await self._drain_notifications(cache_key, pending)
-
-    async def _drain_notifications(self, cache_key: str, pending: deque[Service]):
-        try:
+            try:
+                await self.sub_callback_manager.service_changed(cache_key, service)
+            except Exception as exc:
+                # Preserve the caller's error, but don't strand accepted updates.
+                # Dispatcher cancellation must instead skip straight to cleanup.
+                first_error = exc
             while pending:
                 try:
                     await self.sub_callback_manager.service_changed(cache_key, pending.popleft())
@@ -158,8 +163,28 @@ class ServiceInfoCache:
                     # The queued caller has returned. Keep later updates deliverable
                     # without masking a failure from the original callback.
                     self.logger.exception("notification failed for service %s", cache_key)
+            if first_error is not None:
+                raise first_error
         finally:
-            del self._pending_notifications[cache_key]
+            self._pending_notifications.pop(cache_key, None)
+
+    async def shutdown(self):
+        self._closing = True
+        # A listener can shut down its own client. It cannot wait for itself.
+        tasks = self._notification_tasks - {asyncio.current_task()}
+        try:
+            if tasks:
+                await asyncio.wait(tasks, timeout=self._NOTIFICATION_SHUTDOWN_TIMEOUT)
+        finally:
+            self.sub_callback_manager.stop()
+            for pending in self._pending_notifications.values():
+                pending.clear()
+            self._pending_notifications.clear()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def get_service_info(self, service_name, group_name, clusters) -> Service:
         cache_key = get_service_cache_key(get_group_name(service_name, group_name), clusters)

@@ -11,6 +11,10 @@ class SubscribeManager:
     def __init__(self):
         self.callback_func_wrapper_map: Dict[str, List[SubscribeCallbackFuncWrapper]] = {}
         self.mux = asyncio.Lock()
+        self._stopped = False
+
+    def stop(self):
+        self._stopped = True
 
     def is_subscribed(self, service_name: str, clusters: str) -> bool:
         key = get_service_cache_key(service_name, clusters)
@@ -36,4 +40,7 @@ class SubscribeManager:
     async def service_changed(self, cache_key: str, service: Service):
         if cache_key in self.callback_func_wrapper_map:
             for callback_func in self.callback_func_wrapper_map[cache_key]:
+                # The previous listener may have shut down the client.
+                if self._stopped:
+                    return
                 await callback_func.notify_listener(service)

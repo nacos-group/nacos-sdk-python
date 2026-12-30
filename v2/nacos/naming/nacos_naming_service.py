@@ -235,5 +235,8 @@ class NacosNamingService(NacosClient):
         return self.grpc_client_proxy.server_health()
 
     async def shutdown(self) -> None:
-        await self.grpc_client_proxy.close_client()
         self.service_info_updater.stop()
+        try:
+            await self.service_info_holder.shutdown()
+        finally:
+            await self.grpc_client_proxy.close_client()

@@ -370,6 +370,110 @@ class TestNamingCachePersistence(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, [query.hosts, third.hosts, fourth.hosts])
         self.assertEqual(second, first)
 
+    def naming_client(self):
+        naming = NacosNamingService.__new__(NacosNamingService)
+        naming.service_info_holder = self.cache
+        naming.grpc_client_proxy = AsyncMock(spec=NamingGRPCClientProxy)
+        naming.service_info_updater = ServiceInfoUpdater(self.cache, 1, naming.grpc_client_proxy)
+        return naming
+
+    async def test_shutdown_stops_blocked_listener_without_starting_queued_callbacks(self):
+        naming = self.naming_client()
+        first, second, third, fourth = [self.make_service(version=v) for v in range(1, 5)]
+        queue = asyncio.Queue(maxsize=1)
+        blocked = asyncio.Event()
+        started = []
+
+        async def callback(instances):
+            started.append(instances)
+            if queue.full():
+                blocked.set()
+            await queue.put(instances)
+
+        await self.register_listener(first, callback)
+        await self.cache.process_service(first)
+        query = asyncio.create_task(self.cache.process_service(second))
+        await asyncio.wait_for(blocked.wait(), timeout=5)
+        query.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await query
+        handler = NamingPushRequestHandler(self.cache.logger, self.cache)
+        await handler.request_reply(NotifySubscriberRequest(serviceInfo=third))
+        dispatchers = set(self.cache._notification_tasks)
+        self.assertEqual(len(dispatchers), 1)
+        try:
+            await asyncio.wait_for(naming.shutdown(), timeout=5)
+            self.assertTrue(all(task.done() for task in dispatchers))
+            self.assertFalse(self.cache._notification_tasks)
+            self.assertFalse(self.cache._pending_notifications)
+            await asyncio.wait_for(self.cache.process_service(fourth), timeout=2)
+            self.assertEqual(started, [first.hosts, second.hosts])
+        finally:
+            # A failing assertion must not leave a blocked callback at loop teardown.
+            queue.get_nowait()
+            for task in dispatchers:
+                task.cancel()
+            await asyncio.gather(*dispatchers, return_exceptions=True)
+
+    async def test_shutdown_from_listener_does_not_wait_for_itself_or_call_next_listener(self):
+        naming = self.naming_client()
+        service = self.make_service()
+        calls = []
+
+        async def stop(instances):
+            await self.cache.process_service(self.make_service(version=2))
+            await naming.shutdown()
+            calls.append(instances)
+
+        await self.register_listener(service, stop)
+        await self.register_listener(service, AsyncMock(side_effect=calls.append))
+        await asyncio.wait_for(self.cache.process_service(service), timeout=5)
+        self.assertEqual(calls, [service.hosts])
+        self.assertFalse(self.cache._notification_tasks)
+        self.assertFalse(self.cache._pending_notifications)
+
+    async def test_shutdown_allows_accepted_notifications_to_finish(self):
+        naming = self.naming_client()
+        first, second = self.make_service(), self.make_service(version=2)
+        entered, resume = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def callback(instances):
+            entered.set()
+            await resume.wait()
+            calls.append(instances)
+
+        await self.register_listener(first, callback)
+        query = asyncio.create_task(self.cache.process_service(first))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await self.cache.process_service(second)
+        asyncio.get_running_loop().call_soon(resume.set)
+        await naming.shutdown()
+        self.assertEqual(calls, [first.hosts, second.hosts])
+        await query
+
+    async def test_shutdown_during_cache_write_does_not_schedule_a_dispatcher(self):
+        naming = self.naming_client()
+        service = self.make_service()
+        notifications = await self.capture_notifications(service)
+        writing, resume = asyncio.Event(), asyncio.Event()
+
+        async def slow_write(*args):
+            writing.set()
+            await resume.wait()
+
+        with patch("v2.nacos.naming.cache.service_info_cache.write_to_file", slow_write):
+            update = asyncio.create_task(self.cache.process_service(service))
+            await asyncio.wait_for(writing.wait(), timeout=5)
+            try:
+                await asyncio.wait_for(naming.shutdown(), timeout=5)
+            finally:
+                resume.set()
+            await asyncio.wait_for(update, timeout=5)
+        self.assertEqual(notifications, [])
+        self.assertFalse(self.cache._notification_tasks)
+        self.assertFalse(self.cache._pending_notifications)
+
     async def test_detached_listener_error_is_reported_after_cancellation(self):
         service = self.make_service()
         started, resume, reported = asyncio.Event(), asyncio.Event(), asyncio.Event()
