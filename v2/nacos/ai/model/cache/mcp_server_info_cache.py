@@ -2,6 +2,7 @@ import asyncio
 import logging
 from typing import Dict, Optional
 
+from v2.nacos.ai.model.cache._subscription_polling import _SubscriptionPolling
 from v2.nacos.ai.model.cache.mcp_server_subscribe_manager import \
 	McpServerSubscribeManager
 from v2.nacos.ai.model.mcp.mcp import McpServerDetailInfo
@@ -9,14 +10,14 @@ from v2.nacos.ai.util.mcp_server_util import build_mcp_server_key
 from v2.nacos.common.constants import Constants
 
 
-class McpServerInfoCacheHolder:
+class McpServerInfoCacheHolder(_SubscriptionPolling):
 
 	def __init__(self, subscribe_manager: McpServerSubscribeManager, ai_proxy):
+		super().__init__()
 		self.mcp_server_subscribe_manager = subscribe_manager
 		self.mcp_server_cache: Dict[str, McpServerDetailInfo] = {}
 		self.cache_lock = asyncio.Lock()
 		self.logger = logging.getLogger(Constants.AI_MODULE)
-		self.task : Dict[str, asyncio.Task] = {}
 
 		from v2.nacos.ai.remote.ai_grpc_client_proxy import AIGRPCClientProxy
 		if not isinstance(ai_proxy, AIGRPCClientProxy):
@@ -24,41 +25,29 @@ class McpServerInfoCacheHolder:
 					"ai_proxy must be AIGRPCClientProxy instance")
 		self.ai_proxy = ai_proxy
 
+	async def add_mcp_server_update_task(self, mcp_name: str, version: str):
+		# The initial callback may have already unsubscribed.
+		if self.mcp_server_subscribe_manager.is_subscribed(mcp_name, version):
+			key = build_mcp_server_key(mcp_name, version)
+			self._start_polling(key, self.update_mcp_server, mcp_name, version)
 
-	async def shutdown(self):
-		for task in self.task.values():
-			task.cancel()
-		for task in self.task.values():
-			try:
-				await task
-			except asyncio.CancelledError:
-				pass
-		self.task.clear()
-
-	async def add_mcp_server_update_task(self,mcp_name:str ,version:str):
-		key = build_mcp_server_key(mcp_name,version)
-		if key not in self.task:
-			self.task[key] = asyncio.create_task(self.update_mcp_server(mcp_name,version))
-
-	async def remove_mcp_server_update_task(self,mcp_name:str ,version:str):
-		key = build_mcp_server_key(mcp_name, version)
-		if key in self.task:
-			self.task[key].cancel()
-			try:
-				await self.task[key]
-			except asyncio.CancelledError:
-				pass
-			del self.task[key]
+	async def remove_mcp_server_update_task(self, mcp_name: str, version: str):
+		await self._stop_polling(build_mcp_server_key(mcp_name, version))
 
 	async def update_mcp_server(self,mcp_name:str,version:str):
+		key = build_mcp_server_key(mcp_name, version)
 		while True:
 			try:
-				mcp_server_detail = await self.ai_proxy.query_mcp_server(mcp_name, version)
-				await self.process_mcp_server_detail_info(mcp_server_detail)
+				async with self._poll_request(mcp_name, key) as accept:
+					detail = await self.ai_proxy.query_mcp_server(mcp_name, version)
+					await self.process_mcp_server_detail_info(detail, accept)
 			except Exception as e:
 				self.logger.error(
 						f"query mcp server error: {mcp_name} -> {version},{e}")
 
+			# A callback can remove or replace this task. Let it finish before exiting.
+			if self.task.get(key) is not asyncio.current_task():
+				return
 			try:
 				await asyncio.sleep(10)
 			except asyncio.TimeoutError:
@@ -74,33 +63,29 @@ class McpServerInfoCacheHolder:
 				return None
 
 	async def process_mcp_server_detail_info(self,
-			mcp_server_detail_info: McpServerDetailInfo):
+			mcp_server_detail_info: McpServerDetailInfo, accept=None):
 		mcp_name = mcp_server_detail_info.name
 		version = mcp_server_detail_info.versionDetail.version
 		is_latest = mcp_server_detail_info.versionDetail.is_latest
 		key = build_mcp_server_key(mcp_name, version)
+		latest_key = build_mcp_server_key(mcp_name, None)
+		keys = (key, latest_key) if is_latest and key != latest_key else (key,)
+		if accept is not None:
+			# An in-flight poll may share keys with a notification already in progress.
+			await self._wait_for_notifications(keys)
 		async with self.cache_lock:
+			if accept is not None and not accept(keys):
+				return
 			old_mcp_server = self.mcp_server_cache.get(key)
-			self.mcp_server_cache[key] = mcp_server_detail_info
-			if is_latest is not None and is_latest:
-				latest_key = build_mcp_server_key(mcp_name, None)
-				self.mcp_server_cache[latest_key] = mcp_server_detail_info
+			for cache_key in keys:
+				self.mcp_server_cache[cache_key] = mcp_server_detail_info
 
-		if old_mcp_server is None or self.is_mcp_server_changed(old_mcp_server,
-																mcp_server_detail_info):
-			for callback_func in self.mcp_server_subscribe_manager.subscribers.get(
-					key, []):
-				await callback_func(mcp_server_detail_info.id,
-									mcp_server_detail_info.namespaceId,
-									mcp_server_detail_info.name,
-									mcp_server_detail_info)
-			if is_latest is not None and is_latest:
-				for callback_func in self.mcp_server_subscribe_manager.subscribers.get(
-						latest_key, []):
-					await callback_func(mcp_server_detail_info.id,
-										mcp_server_detail_info.namespaceId,
-										mcp_server_detail_info.name,
-										mcp_server_detail_info)
+		if old_mcp_server is None or self.is_mcp_server_changed(old_mcp_server, mcp_server_detail_info):
+			await self._notify(
+				keys, self.mcp_server_subscribe_manager.subscribers,
+				mcp_server_detail_info.id, mcp_server_detail_info.namespaceId,
+				mcp_name, mcp_server_detail_info,
+			)
 
 	def is_mcp_server_changed(self, old_mcp_server: McpServerDetailInfo,
 			new_mcp_server: McpServerDetailInfo):
