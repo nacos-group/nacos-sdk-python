@@ -55,13 +55,13 @@ class SubscribeCacheData:
         self.config_chain_manager = chain_manager
         self.is_sync_with_server = is_sync_with_server
         self.lock = asyncio.Lock()
+        self._dispatch_lock = asyncio.Lock()
 
     async def add_listener(self, listener: Optional[Callable]):
         if listener is None:
             raise NacosException(INVALID_PARAM, "cache data listener is None")
         async with self.lock:
-            if any(CacheDataListenerWrap(listener, self.md5) == existing_listener for existing_listener in
-                   self.cache_data_listeners):
+            if any(wrap.listener == listener for wrap in self.cache_data_listeners):
                 return
 
             self.cache_data_listeners.append(CacheDataListenerWrap(listener, self.md5))
@@ -70,18 +70,26 @@ class SubscribeCacheData:
         if listener is None:
             return
         async with self.lock:
-            self.cache_data_listeners = [existing_listener for existing_listener in self.cache_data_listeners
-                                         if existing_listener.listener != listener]
+            for wrap in self.cache_data_listeners:
+                if wrap.listener == listener:
+                    wrap.removed = True
+            self.cache_data_listeners = [wrap for wrap in self.cache_data_listeners if not wrap.removed]
 
     async def execute_listener(self):
+        # Snapshot the revision before waiting for an earlier notification.
         async with self.lock:
-            for listener_wrap in self.cache_data_listeners:
-                if listener_wrap.last_md5 != self.md5:
-                    listener_wrap.last_md5 = self.md5
+            listeners = list(self.cache_data_listeners)
+            md5, content, encrypted_data_key = self.md5, self.content, self.encrypted_data_key
+
+        # Keep delivery ordered without holding the lock used by add/remove.
+        async with self._dispatch_lock:
+            for listener_wrap in listeners:
+                if not listener_wrap.removed and listener_wrap.last_md5 != md5:
+                    listener_wrap.last_md5 = md5
                     param = ConfigParam(data_id=self.data_id,
                                         group=self.group,
-                                        content=self.content,
-                                        encrypted_data_key=self.encrypted_data_key,
+                                        content=content,
+                                        encrypted_data_key=encrypted_data_key,
                                         usage_type=UsageType.response_type.value
                                         )
                     self.config_chain_manager.do_filters(param)
@@ -93,6 +101,7 @@ class CacheDataListenerWrap:
     def __init__(self, listener: Callable, last_md5):
         self.listener = listener
         self.last_md5 = last_md5
+        self.removed = False
 
     def __eq__(self, other):
         if not isinstance(other, CacheDataListenerWrap):
