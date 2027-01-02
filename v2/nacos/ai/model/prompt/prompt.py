@@ -1,3 +1,4 @@
+import re
 from typing import Optional, Dict, List
 
 from pydantic import BaseModel
@@ -35,7 +36,8 @@ class Prompt(BaseModel):
 		"""Render the prompt template by replacing {{variableName}} with values.
 
 		First applies default values from variable definitions (self.variables),
-		then overrides with user-provided values.
+		then overrides with user-provided values. Placeholders inside either
+		kind of value are kept as literal text.
 
 		Example:
 			prompt = Prompt(template="Hello {{name}}, welcome to {{place}}!")
@@ -56,11 +58,11 @@ class Prompt(BaseModel):
 		if not merged:
 			return self.template
 
-		result = self.template
-		for key, value in merged.items():
-			placeholder = "{{" + key + "}}"
-			result = result.replace(placeholder, value if value is not None else "")
-		return result
+		def replace(match):
+			value = merged.get(match.group(1), match.group(0))
+			return value if value is not None else ""
+
+		return re.sub(r"\{\{([^{}]*)\}\}", replace, self.template)
 
 	def __str__(self):
 		return f"Prompt(promptKey='{self.promptKey}', version='{self.version}')"
