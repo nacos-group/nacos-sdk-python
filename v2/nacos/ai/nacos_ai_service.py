@@ -218,11 +218,8 @@ class NacosAIService(NacosClient):
 		if not param.subscribe_callback:
 			raise NacosException(INVALID_PARAM, "subscribe_callback is required")
 
-		await self.prompt_subscribe_manager.register_subscriber(
+		return await self.prompt_cache_holder.subscribe_prompt(
 			param.prompt_key, param.version, param.label, param.subscribe_callback)
-		result = await self.prompt_cache_holder.subscribe_prompt(
-			param.prompt_key, param.version, param.label)
-		return result
 
 	async def unsubscribe_prompt(self, param: SubscribePromptParam):
 		if not param.prompt_key or len(param.prompt_key) == 0:

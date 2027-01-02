@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from typing import Dict, Optional
+from typing import Awaitable, Callable, Dict, Optional
 
 from v2.nacos.ai.model.cache.prompt_subscribe_manager import PromptSubscribeManager
 from v2.nacos.ai.model.prompt.prompt import Prompt
@@ -41,17 +41,20 @@ class PromptCacheHolder:
 		self.tasks.clear()
 
 	async def subscribe_prompt(self, prompt_key: str, version: Optional[str],
-			label: Optional[str]) -> Optional[Prompt]:
+			label: Optional[str],
+			callback: Optional[Callable[[str, Prompt], Awaitable[None]]] = None) -> Optional[Prompt]:
 		cache_key = build_prompt_cache_key(prompt_key, version, label)
 		prompt = None
 		try:
 			prompt = await self.ai_client_proxy.query_prompt(prompt_key, version, label, None)
-			self._process_prompt(prompt_key, cache_key, prompt)
 		except NacosException as e:
 			if e.error_code != NOT_FOUND:
 				raise
-			self._process_prompt(prompt_key, cache_key, None)
 
+		# Register after the lookup succeeds (or returns NOT_FOUND), before the initial notification.
+		if callback is not None:
+			await self.prompt_subscribe_manager.register_subscriber(prompt_key, version, label, callback)
+		self._process_prompt(prompt_key, cache_key, prompt)
 		self._add_update_task(prompt_key, version, label)
 		self.logger.info(f"Subscribed prompt: {prompt_key}, version: {version}, label: {label}")
 		return prompt
