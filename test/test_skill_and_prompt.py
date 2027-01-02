@@ -87,6 +87,20 @@ class TestPromptRender(unittest.TestCase):
 		result = prompt.render()
 		self.assertEqual(result, "Hello {{name}}!")
 
+	def test_render_preserves_placeholders_in_supplied_text_in_either_order(self):
+		prompt = self._make_prompt("{{excerpt}} | {{city}} | {{excerpt}}")
+		excerpt = r"Example: {{city}} in C:\1"
+		for values in ({"excerpt": excerpt, "city": "杭州"}, {"city": "杭州", "excerpt": excerpt}):
+			with self.subTest(values=values):
+				self.assertEqual(prompt.render(values), f"{excerpt} | 杭州 | {excerpt}")
+
+	def test_render_preserves_placeholders_in_defaults_and_unknown_names(self):
+		prompt = self._make_prompt(
+			"{{example}} {{user.name}} {{unknown}}",
+			variables=[PromptVariable(name="example", defaultValue="Use {{user.name}}")],
+		)
+		self.assertEqual(prompt.render({"user.name": "Ada"}), "Use {{user.name}} Ada {{unknown}}")
+
 	def test_render_template_none(self):
 		prompt = self._make_prompt(None)
 		self.assertIsNone(prompt.render({"name": "Alice"}))
